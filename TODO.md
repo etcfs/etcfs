@@ -74,6 +74,53 @@ node's startup costs O(cluster extents) in time and memory. Paginate first; a
 per-arena index key would make it O(own data) at one extra key per extent
 commit. Small (pagination) to medium (index).
 
+## Security hardening
+
+From the threat model in `SECURITY.md`: etcd is the source of truth and every
+node writes both etcd and the shared device. Properties the design accepts
+(node-local POSIX locks, root on a node reading the device) are not listed.
+Encryption at rest is item 1 above; the backup block-reuse race is under Future
+Extensions in the docs.
+
+**S1. Run and measure etcd with TLS.** Every benchmark and chaos cluster runs
+etcd without TLS, because the shared `bootstrap-cluster.sh` has none
+(design-decisions, "The AWS setup path shares the chaos suite's bootstrap").
+Add client certificates generated fresh on every run, so no state is carried
+between runs, then rerun the untar and node-kill scenarios to put a number on
+the commit-path cost. Until then the thesis can say TLS is supported, not what
+it costs.
+
+**S2. Per-node etcd roles.** Every node's credentials can write the whole
+keyspace, so one compromised node can forge any metadata. etcd RBAC is
+prefix-based: try a role per node limited to its own arena, lock-session and
+membership keys plus the shared namespace and extent prefixes. Check first
+whether the key layout allows a useful split; if every node needs the whole
+keyspace anyway, document that in `SECURITY.md` instead.
+
+**S3. Refuse single-signal fencing on a shared volume.** In single-signal mode
+a fenced node's in-flight device writes are not stopped; the daemon only warns
+(`cmd/etcfuse-meta/main.go`). Refuse to start on a Multi-Attach volume without
+`--ebs-volume-id` or `--nvme-reservations` unless an explicit override flag is
+passed.
+
+**S4. Data checksums.** EtcFS keeps none and trusts the device. A checksum in
+each extent value would catch torn or misdirected writes and the backup race's
+wrong-bytes case. Cost: hashing on the write path and a larger value per extent
+commit. Decide, then measure.
+
+**S5. Bound FUSE request blocking.** A request can block for the whole
+self-fence window during a transient etcd stall
+(`fault-injection-during-join-leave.md`). Pick a deadline per operation class.
+
+**S6. Check the IPC socket directory at startup.** `ListenPrivate`
+(`internal/ipc/socket.go`) creates the directory `0700`, but `MkdirAll` leaves
+an existing directory's mode and owner untouched, so a looser pre-existing
+directory lets another local user issue filesystem operations. Stat it and
+refuse anything not owned by the daemon's user or looser than `0700`. Related:
+`--metrics-addr` is off by default, but `:9090`-style values bind every
+interface and disclose node identities, arena occupancy and fencing state; warn
+when it is not loopback or a private address.
+
 ## Deferred
 
 Measured, understood, and parked — not because they do not matter, but because
